@@ -4,8 +4,26 @@
 #include "crow_all.h"
 //clang-format on
 
-#include <windows.h>
+#include <sys/stat.h>
+#ifndef S_ISREG
+#define S_ISREG(m) (((m)&S_IFMT) == S_IFREG)
+#endif
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <cstring>
+#endif
+
+#include <chrono>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <unordered_set>
@@ -13,6 +31,7 @@
 #include "json.hpp"
 #include "openvr.h"
 
+#ifdef _WIN32
 static std::string GetLastErrorAsString() {
   const DWORD errorMessageId = ::GetLastError();
   if (errorMessageId == 0) return std::string();
@@ -27,6 +46,11 @@ static std::string GetLastErrorAsString() {
 
   return message;
 }
+#else
+static std::string GetLastErrorAsString() {
+  return errno == 0 ? std::string() : std::string(strerror(errno));
+}
+#endif
 
 crow::response GetSettings(nlohmann::json& json) {
   for (auto& el : json.items()) {
@@ -128,6 +152,7 @@ crow::response SetSettings(const nlohmann::json& json) {
   return crow::response{200, "Successfully saved settings"};
 }
 
+#ifdef _WIN32
 template <typename T>
 static bool ConnectAndSendPipe(const std::string& pipeName, T& data) {
   HANDLE pipeHandle;
@@ -153,6 +178,33 @@ static bool ConnectAndSendPipe(const std::string& pipeName, T& data) {
 
   return true;
 }
+#else
+// Linux: the driver exposes each Windows named pipe as an abstract unix socket with the same name,
+// \\.\pipe\vrapplication\ffb\curl\right -> @vrapplication/ffb/curl/right (see the driver's Util/IpcName.h)
+template <typename T>
+static bool ConnectAndSendPipe(const std::string& pipeName, T& data) {
+  static const std::string prefix = "\\\\.\\pipe\\";
+  std::string name = pipeName.rfind(prefix, 0) == 0 ? pipeName.substr(prefix.length()) : pipeName;
+  for (char& c : name)
+    if (c == '\\') c = '/';
+
+  const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  const size_t length = std::min(name.length(), sizeof(addr.sun_path) - 1);
+  memcpy(addr.sun_path + 1, name.data(), length);
+
+  bool ok = connect(fd, reinterpret_cast<sockaddr*>(&addr), static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + length)) == 0;
+  if (ok) ok = send(fd, &data, sizeof(data), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(data));
+
+  const int err = errno;
+  close(fd);
+  errno = err;
+  return ok;
+}
+#endif
 
 struct PoseCalibrationData {
   PoseCalibrationData(bool start) : start(start){};
@@ -223,7 +275,11 @@ std::string GetOpenVRErrorAsString(vr::EVRInitError err) {
       return "A HMD was not found. Please plug it in before trying to use the app.";
     default: {
       std::stringstream ss;
+#ifdef _WIN32
       ss << "Unknown Error: " << err << ". Please kill SteamVR (VRServer.exe) in task manager and try again.";
+#else
+      ss << "Unknown Error: " << err << " (" << vr::VR_GetVRInitErrorAsEnglishDescription(err) << "). Please restart SteamVR and try again.";
+#endif
 
       return ss.str();
     }
@@ -236,17 +292,50 @@ std::unordered_set<crow::websocket::connection*> connections;
 
 std::atomic<bool> isRunning = true;
 
+// --serve <dir>: also serve the built UI (public/) so it can be used from a web browser instead of the Tauri shell.
+// In that mode browser tabs come and go, so closing the websocket does not shut the sidecar down; it exits with SteamVR.
+static std::string g_serveDirectory;
+
+static crow::response ServeStatic(const std::string& requestPath) {
+  std::string path = requestPath.empty() ? "index.html" : requestPath;
+  if (path.find("..") != std::string::npos) return crow::response(404);
+
+  std::string full = g_serveDirectory + "/" + path;
+  struct stat st {};
+  if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) full = g_serveDirectory + "/index.html";  // single page app routes
+
+  crow::response res;
+  res.set_static_file_info_unsafe(full);
+  // the UI reads its settings on load, make sure an old copy is never used
+  res.add_header("Cache-Control", "no-store");
+  return res;
+}
+
+static std::atomic<bool> vrShutdownDone = false;
+static void ShutdownOpenVR() {
+  if (!vrShutdownDone.exchange(true)) vr::VR_Shutdown();
+}
+
 void close() {
   for (auto u : connections) u->send_text("shutdown");
 
   app.stop();
 
-  vr::VR_Shutdown();
+  ShutdownOpenVR();
 
   isRunning = false;
 }
 
-int main() {
+int main(int argc, char** argv) {
+  bool openBrowser = false;
+  uint16_t port = 18080;
+  for (int i = 1; i < argc; i++) {
+    const std::string arg = argv[i];
+    if (arg == "--serve" && i + 1 < argc) g_serveDirectory = argv[++i];
+    else if (arg == "--open") openBrowser = true;
+    else if (arg == "--port" && i + 1 < argc) port = static_cast<uint16_t>(std::stoi(argv[++i]));
+  }
+
   vr::EVRInitError initErr = InitOpenVR();
   if (initErr != vr::EVRInitError::VRInitError_None) {
     std::cerr << GetOpenVRErrorAsString(initErr) << std::endl;
@@ -279,7 +368,21 @@ int main() {
     return ServoTest(json);
   });
 
-  CROW_ROUTE(app, "/")([]() { return "Pong"; });
+  CROW_ROUTE(app, "/ping")([]() { return "Pong"; });
+
+  if (g_serveDirectory.empty()) {
+    CROW_ROUTE(app, "/")([]() { return "Pong"; });
+  } else {
+    CROW_ROUTE(app, "/")([]() { return ServeStatic(""); });
+    // catch-all (only used when no API route matches, so /ws keeps working)
+    CROW_CATCHALL_ROUTE(app)([](const crow::request& req) {
+      if (req.method != crow::HTTPMethod::Get) return crow::response(404);
+      std::string path = req.url;
+      if (const size_t q = path.find('?'); q != std::string::npos) path.erase(q);
+      while (!path.empty() && path.front() == '/') path.erase(0, 1);
+      return ServeStatic(path);
+    });
+  }
 
   CROW_ROUTE(app, "/ws")
       .websocket(&app)
@@ -293,6 +396,7 @@ int main() {
         CROW_LOG_INFO << "websocket connection closed: " << reason;
         std::lock_guard<std::mutex> _(connectionMutex);
         connections.erase(&conn);
+        if (!g_serveDirectory.empty()) return;  // browser mode: tabs may close and reopen
         isRunning = false;
 
         close();
@@ -301,10 +405,31 @@ int main() {
       })
       .onmessage([&](crow::websocket::connection& /*conn*/, const std::string& data, bool is_binary) {
         std::lock_guard<std::mutex> _(connectionMutex);
-        if (data == "shutdown") close();
+        if (data == "shutdown" && g_serveDirectory.empty()) close();
       });
 
-  std::thread serverThread = std::thread([&]() { app.port(18080).multithreaded().run(); });
+  app.loglevel(crow::LogLevel::Warning);
+
+  // localhost only: the API can rewrite SteamVR settings
+  std::thread serverThread = std::thread([&]() { app.bindaddr("127.0.0.1").port(port).multithreaded().run();
+    // run() returns when the server stops (Crow handles SIGINT/SIGTERM): leave the main loop too
+    isRunning = false;
+  });
+
+  if (!g_serveDirectory.empty()) {
+    const std::string url = "http://localhost:" + std::to_string(port) + "/";
+    std::cout << "OpenGloves UI: " << url << std::endl;
+#ifndef _WIN32
+    if (openBrowser) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      if (fork() == 0) {
+        setsid();
+        execlp("xdg-open", "xdg-open", url.c_str(), (char*)nullptr);
+        _exit(127);
+      }
+    }
+#endif
+  }
 
   while (isRunning) {
     vr::VREvent_t event;
@@ -318,8 +443,12 @@ int main() {
       }
     }
 
-    Sleep(100);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
+
+  app.stop();
+  if (serverThread.joinable()) serverThread.join();
+  ShutdownOpenVR();
 
   std::cout << "closing program" << std::endl;
   return 0;

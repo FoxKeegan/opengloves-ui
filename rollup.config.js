@@ -12,6 +12,19 @@ import json from "@rollup/plugin-json";
 const fs = require("fs");
 
 const production = !process.env.ROLLUP_WATCH;
+
+// UI_TARGET=browser: build for a plain web browser served by the sidecar (Linux, no Tauri/webkit2gtk needed).
+// Every @tauri-apps/api import is redirected to a small browser implementation.
+const browserTarget = process.env.UI_TARGET === "browser";
+const tauriBrowserShim = () => ({
+  name: "tauri-browser-shim",
+  resolveId(source) {
+    if (source === "@tauri-apps/api" || source.startsWith("@tauri-apps/api/")) {
+      return require("path").resolve(__dirname, "src/browser-shim/tauri-api.js");
+    }
+    return null;
+  },
+});
 process.env.NODE_ENV = production ? "production" : "development";
 
 function serve() {
@@ -49,6 +62,7 @@ export default {
     inlineDynamicImports: true,
   },
   plugins: [
+    browserTarget && tauriBrowserShim(),
     commonjs({
       sourceMap: false,
     }),

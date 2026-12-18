@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Starts the OpenGloves UI service (if it isn't already running) and opens it in the default browser.
+# The service talks to SteamVR, so SteamVR is started if needed; it exits when SteamVR does.
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+PORT="${OPENGLOVES_UI_PORT:-18080}"
+URL="http://localhost:$PORT/"
+
+if curl -s -m 1 "${URL}ping" >/dev/null 2>&1; then
+  exec xdg-open "$URL"
+fi
+
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/opengloves-ui.log"
+mkdir -p "$(dirname "$LOG")"
+setsid "$DIR/opengloves-ui-sidecar" --serve "$DIR/public" --port "$PORT" --open >"$LOG" 2>&1 < /dev/null &
+sleep 3
+if ! kill -0 $! 2>/dev/null; then
+  msg="OpenGloves UI could not start: $(grep -v '^(' "$LOG" | head -3)"
+  echo "$msg" >&2
+  command -v notify-send >/dev/null && notify-send "OpenGloves UI" "$msg"
+  exit 1
+fi
